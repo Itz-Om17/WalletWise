@@ -112,6 +112,41 @@ def get_cab_distance_groq(from_name: str, to_name: str) -> dict | None:
     return {"dist_km": round(dist, 1), "time_min": round(time, 1)}
 
 
+def generate_recommendation_insight(history, predicted_persona):
+    """
+    Generates a personalized, punchy 1-2 sentence recommendation insight based on the user's travel history.
+    """
+    if not history:
+        return None
+        
+    recent_trips = []
+    for h in history[:3]:
+        src = h.get("src", "Unknown")
+        dst = h.get("dst", "Unknown")
+        price = h.get("route_summary", {}).get("price", "N/A")
+        recent_trips.append(f"{src} to {dst} for ₹{price}")
+        
+    trips_str = ", ".join(recent_trips)
+    
+    prompt = f"""
+    You are 'WalletWise AI', a clever, friendly travel assistant.
+    The user's recent trips: {trips_str}.
+    Our Machine Learning model has decided to recommend the '{predicted_persona}' persona for their future travels.
+    
+    Write a fun, punchy, highly personalized 1-2 sentence message telling the user why we recommend the '{predicted_persona}' persona, referencing specific locations and prices from their recent trips. 
+    Make it sound exactly like this example (but adapted to their actual trips and the predicted persona):
+    "Hey there budget buddy! We noticed you've been traveling like a pro with trips from Thane to Ambernath for just ₹15 and CST to Solapur for ₹252. Given your knack for finding affordable routes, we recommend sticking with the 'Budget' persona!"
+    
+    Do not use markdown. Do not recommend a specific new destination, only recommend the '{predicted_persona}' persona. Keep it under 40 words.
+    """
+
+    messages = [
+        {"role": "system", "content": "You are WalletWise AI. Write extremely concise, engaging, personalized text. Never use markdown."},
+        {"role": "user", "content": prompt}
+    ]
+
+    return _call_groq(messages)
+
 def apply_feedback_to_db(db, persona, user_text):
     """
     End-to-end feedback loop: parses text with Groq and instantly updates MongoDB constraints.

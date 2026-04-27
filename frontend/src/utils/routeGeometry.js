@@ -3,13 +3,16 @@ import STATION_COORDS from '../data/stationCoords';
 const MODE_LINE_WEIGHT = { train: 7, bus: 7, cab: 8, flight: 5 };
 const MODE_DASH = { cab: '12, 10', flight: '6, 12' };
 
-export function resolveCoords(stationName) {
+export function resolveCoords(stationName, isCode = false) {
   if (!stationName) return null;
   if (STATION_COORDS[stationName]) return STATION_COORDS[stationName];
-  const upper = stationName.toUpperCase();
+  const upper = String(stationName).toUpperCase();
   for (const [key, val] of Object.entries(STATION_COORDS)) {
     if (key.toUpperCase() === upper) return val;
   }
+  
+  if (isCode || upper.length <= 4) return null;
+
   for (const [key, val] of Object.entries(STATION_COORDS)) {
     if (upper.includes(key.toUpperCase()) || key.toUpperCase().includes(upper)) {
       return val;
@@ -38,8 +41,8 @@ export async function buildLinesForRoute(rt, overrideColor) {
   if (!rt || !rt.segments) return { lines, wps };
 
   for (const seg of rt.segments) {
-    const fromCoords = resolveCoords(seg.board_station);
-    const toCoords = resolveCoords(seg.alight_station);
+    const fromCoords = resolveCoords(seg.board_station) || resolveCoords(seg.board_code, true);
+    const toCoords = resolveCoords(seg.alight_station) || resolveCoords(seg.alight_code, true);
     if (!fromCoords || !toCoords) continue;
 
     if (wps.length === 0 || wps[wps.length - 1].name !== seg.board_station) {
@@ -53,7 +56,7 @@ export async function buildLinesForRoute(rt, overrideColor) {
       if (seg.mode === 'bus' && seg.stops && seg.stops.length > 0) {
         const allPoints = [fromCoords];
         for (const stop of seg.stops) {
-          const sc = resolveCoords(stop.code);
+          const sc = resolveCoords(stop.name) || resolveCoords(stop.code, true);
           if (sc) allPoints.push(sc);
         }
         allPoints.push(toCoords);
@@ -85,7 +88,7 @@ export async function buildLinesForRoute(rt, overrideColor) {
       const trainPoints = [fromCoords];
       if (seg.stops && seg.stops.length > 0) {
         for (const stop of seg.stops) {
-          const sc = resolveCoords(stop.code);
+          const sc = resolveCoords(stop.name) || resolveCoords(stop.code, true);
           if (sc) trainPoints.push(sc);
         }
       }

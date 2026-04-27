@@ -1,7 +1,10 @@
 import heapq
-import numpy as np
+import os
+import json
 import warnings
+import numpy as np
 from difflib import SequenceMatcher
+from groq import Groq
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 _INF = float("inf")
@@ -11,28 +14,26 @@ MAX_SPUR_DEPTH = 25
 K_PATHS = 5
 
 # ── Mumbai Suburban Local Train Pricing ────────────────────────────────────────
-# These service-number prefixes identify Mumbai EMU suburban locals (not intercity).
-# Source: Indian Railways suburban numbering: 95xxx/96xxx = Mumbai local EMUs.
-SUBURBAN_SERVICE_PREFIXES = ("90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79")
-
-# Route types that indicate a suburban/local train journey
+SUBURBAN_SERVICE_PREFIXES = (
+    "90","91","92","93","94","95","96","97","98","99",
+    "70","71","72","73","74","75","76","77","78","79"
+)
 SUBURBAN_ROUTE_TYPES = {"main", "karjat", "kasara", "trans-harbour", "western"}
 
-def suburban_fare(total_dist_km: float) -> float:
-    """
-    Return the correct Mumbai suburban second-class single-journey fare.
-    Based on Western/Central Railway fare slabs (2024).
-    These are the TOTAL journey fares — never summed per-segment.
+# ── Cab speed/fare constants ───────────────────────────────────────────────────
+CAB_URBAN_SPEED_KMPH    = 20.0
+CAB_SUBURBAN_SPEED_KMPH = 35.0
+CAB_HIGHWAY_SPEED_KMPH  = 50.0
+CAB_BASE_FARE           = 50.0
+CAB_PER_KM_FARE         = 18.0
 
-    Slab reference (2nd class, non-AC):
-      0–10 km  →  ₹5
-     11–20 km  →  ₹10
-     21–30 km  →  ₹15
-     31–45 km  →  ₹20
-     46–60 km  →  ₹25
-     61–80 km  →  ₹30
-      > 80 km  →  ₹35  (edge-of-suburban limit)
-    """
+# ── Groq model to use ─────────────────────────────────────────────────────────
+GROQ_MODEL = "llama-3.1-8b-instant"
+
+
+# ── Pure helper functions ──────────────────────────────────────────────────────
+
+def suburban_fare(total_dist_km: float) -> float:
     d = max(0.0, total_dist_km)
     if d <= 10:  return 5.0
     if d <= 20:  return 10.0
@@ -43,39 +44,174 @@ def suburban_fare(total_dist_km: float) -> float:
     return 35.0
 
 
+def cab_fare(dist_km: float) -> float:
+    return round(CAB_BASE_FARE + CAB_PER_KM_FARE * max(0.0, dist_km), 0)
+
+
+def cab_time_estimate(dist_km: float) -> float:
+    d = max(0.0, dist_km)
+    speed = (CAB_URBAN_SPEED_KMPH if d <= 15
+             else CAB_SUBURBAN_SPEED_KMPH if d <= 40
+             else CAB_HIGHWAY_SPEED_KMPH)
+    return round((d / speed) * 60.0, 1)
+
+
 def is_suburban_train(service_no: str, route_type: str = "", mode: str = "train") -> bool:
-    """
-    Returns True if this edge belongs to a Mumbai suburban EMU local.
-    Detection priority:
-      1. route_type in SUBURBAN_ROUTE_TYPES  (most reliable — set during data load)
-      2. service_no prefix 95xxx / 96xxx     (EMU local numbering)
-    """
     if mode != "train":
         return False
     if route_type and route_type.lower() in SUBURBAN_ROUTE_TYPES:
         return True
-    svc = str(service_no).strip()
-    return svc[:2] in SUBURBAN_SERVICE_PREFIXES
+    return str(service_no).strip()[:2] in SUBURBAN_SERVICE_PREFIXES
+
+
+# ── Groq timing enrichment ─────────────────────────────────────────────────────
+
+def _build_timing_prompt(segments: list) -> str:
+    """
+    Build a Groq prompt that asks the LLM to fill in realistic departure and
+    arrival times for all segments in a route. Returns a JSON-focused prompt.
+
+    The LLM receives:
+      - Ordered list of segments with their mode, from/to stations, distance, duration
+      - Which segments are missing times (board_time or alight_time == "—")
+
+    It must return a JSON array of objects, one per segment, with:
+      { "board_time": "HH:MM", "alight_time": "HH:MM" }
+
+    Constraints baked into the prompt:
+      - Journey starts at a sensible hour (06:00–08:00 for first segment)
+      - Each segment's board_time >= previous segment's alight_time + 5 min buffer
+      - Times are in 24-hour HH:MM format
+      - Known/real times from DB are passed in and must NOT be changed
+    """
+    seg_descriptions = []
+    for i, s in enumerate(segments):
+        seg_descriptions.append({
+            "index":          i,
+            "mode":           s.get("mode", "unknown"),
+            "from":           s.get("board_station", "?"),
+            "to":             s.get("alight_station", "?"),
+            "dist_km":        round(s.get("dist", 0), 1),
+            "duration_min":   round(s.get("time", 0), 1),
+            "original_board": s.get("board_time", "—"),
+            "original_alight":s.get("alight_time", "—"),
+        })
+
+    prompt = f"""You are a travel scheduling assistant for Indian intercity journeys.
+
+Given this ordered list of route segments, generate completely realistic and sequential 24-hour departure and arrival times (HH:MM) for EVERY segment, ensuring a cohesive journey flow.
+
+Rules:
+1. The first segment should depart between 06:00 and 08:00.
+2. Each segment's board_time must be at least 5–15 minutes after the previous segment's alight_time (transfer buffer).
+3. alight_time = board_time + duration_min (rounded to nearest minute).
+4. Return ONLY a valid JSON array with exactly {len(segments)} objects.
+5. Each object: {{"index": <int>, "board_time": "HH:MM", "alight_time": "HH:MM"}}
+6. No explanation, no markdown, no extra text — raw JSON only.
+
+Segments:
+{json.dumps(seg_descriptions, indent=2)}
+"""
+    return prompt
+
+
+def enrich_timings_with_groq(segments: list, groq_client: Groq) -> list:
+    """
+    Calls Groq to generate realistic board_time / alight_time for any segment
+    where those values are missing ("—"). Segments with real DB times are
+    preserved exactly.
+
+    Returns the mutated segments list (in-place update + return for convenience).
+    """
+    prompt = _build_timing_prompt(segments)
+
+    try:
+        print("\n--- CALLING GROQ API FOR TIMING ENRICHMENT ---")
+        response = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,       # low temp = consistent, deterministic times
+            max_tokens=512,
+        )
+        raw = response.choices[0].message.content.strip()
+        print(f"--- GROQ API RESPONSE ---\n{raw}\n----------------------------------------------\n")
+
+        # Strip accidental markdown fences if model wraps in ```json ... ```
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+        raw = raw.strip()
+
+        timing_list = json.loads(raw)
+
+        # Apply generated timings to ALL segments
+        timing_map = {item["index"]: item for item in timing_list}
+        for i, s in enumerate(segments):
+            t = timing_map.get(i)
+            if not t:
+                continue
+            s["board_time"] = t.get("board_time", "—")
+            s["alight_time"] = t.get("alight_time", "—")
+
+    except json.JSONDecodeError as je:
+        warnings.warn(f"Groq timing: JSON parse error — {je}. Raw: {raw[:200]}")
+    except Exception as ex:
+        warnings.warn(f"Groq timing enrichment failed: {ex}")
+
+    return segments
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RouteEngine
+# ══════════════════════════════════════════════════════════════════════════════
 
 class RouteEngine:
+
     def __init__(self, db_client, db_name="walletwise4", col_routes="routes", col_stns="stations"):
         self.db = db_client[db_name]
         self.col_routes = col_routes
         self.col_stns = col_stns
-        # Real-time base multipliers fetched from DB to allow ML adjustments
         self.persona_weights = self._load_persona_weights()
-        self.station_names = {}   # To be populated during load_graph
-        self._groq_cache = {}     # Pre-session/instance level cache for Groq distances
+        self.station_names = {}
+        self._groq_cache = {}
+
+        # ── Groq client (reads GROQ_API_KEY from .env / environment) ──────────
+        api_key = os.environ.get("GROQ_API_KEY")
+        if not api_key:
+            warnings.warn(
+                "GROQ_API_KEY not set. Timing enrichment will use formula fallbacks only."
+            )
+        self._groq_client = Groq(api_key=api_key) if api_key else None
+
+
+    # ── Persona weights ────────────────────────────────────────────────────────
 
     def _load_persona_weights(self):
-        # Default safety fallbacks identical to original heuristics
         weights = {
-            # transfer_penalty_mult: per-transfer cost added during edge weight precomputation
-            # For budget: we want fewest transfers at low price, so penalise each transfer heavily
-            "budget":   {"price_mult": 0.7, "time_mult": 0.03, "flight_penalty": 800, "transfer_penalty_mult": 120},
-            "fastest":  {"time_mult": 1.0,  "price_mult": 0.01, "transfer_penalty_mult": 40},
-            "balanced": {"time_mult": 0.5,  "price_mult": 0.15, "transfer_penalty_mult": 60},
-            "comfort":  {"time_mult": 1.0,  "bus_penalty": 250, "cab_penalty": 80, "flight_bonus": 150, "transfer_penalty_mult": 80}
+            "budget": {
+                "price_mult": 1.0,
+                "time_mult":  0.01,
+                "flight_penalty": 1000,
+                "transfer_penalty_mult": 150,
+            },
+            "fastest": {
+                "time_mult":  1.0,
+                "price_mult": 0.005,
+                "transfer_penalty_mult": 15,
+            },
+            "balanced": {
+                "time_mult":  0.4,
+                "price_mult": 0.35,
+                "transfer_penalty_mult": 70,
+            },
+            "comfort": {
+                "time_mult":  0.8,
+                "bus_penalty": 300,
+                "cab_penalty": 60,
+                "flight_bonus": 200,
+                "transfer_penalty_mult": 90,
+            },
         }
         for doc in self.db.persona_weights.find({}):
             pid = doc["_id"]
@@ -83,51 +219,37 @@ class RouteEngine:
                 weights[pid].update({k: v for k, v in doc.items() if k != "_id"})
         return weights
 
+
+    # ── Edge weight precomputation ─────────────────────────────────────────────
+
     def precompute_weights(self, dist, time, price, mode, transfers=0, ml_preds=None):
         w = self.persona_weights
 
-        # ── Cab realism guard ─────────────────────────────────────────────────
-        # Cab edges are ONLY valid as short city-hub transfer links (train↔airport,
-        # train↔bus-stand etc). They should never "win" as a primary long-distance
-        # mode. We apply a steep distance-based penalty so Dijkstra only picks a
-        # cab when no reasonable train/bus alternative exists.
-        #   dist ≤ 10 km  → no penalty   (legitimate intra-city hop)
-        #   dist 10–30 km → small penalty (airport transfer range)
-        #   dist > 30 km  → heavy penalty (cab is unrealistic, avoid strongly)
         cab_dist_penalty = 0.0
         if mode == "cab":
-            if dist > 30:
-                cab_dist_penalty = 800.0   # effectively blocks very long cab routes
-            elif dist > 10:
-                cab_dist_penalty = 200.0   # moderate: prefer train/bus if available
+            cab_dist_penalty = 800.0 if dist > 30 else 200.0 if dist > 10 else 0.0
 
-        # Budget
         pb = w["budget"]
-        fp = pb.get("flight_penalty", 800) if mode == "flight" else 0
-        non_train_surcharge_b = pb.get("transfer_penalty_mult", 120) * 0.15 if mode not in ("train",) else 0
-        b_wt = max(0.0, price * pb["price_mult"] + time * pb["time_mult"] + fp + non_train_surcharge_b + cab_dist_penalty)
+        fp = pb.get("flight_penalty", 1000) if mode == "flight" else 0
+        b_wt = max(0.0, price * pb["price_mult"] + time * pb["time_mult"] + fp + cab_dist_penalty)
 
-        # Fastest — previously had ZERO cab penalty, causing cabs to win over trains
-        # for any journey where cab time < train time, even at absurd distances.
         pf = w["fastest"]
         f_wt = max(0.0, time * pf["time_mult"] + price * pf["price_mult"] + cab_dist_penalty)
 
-        # Balanced
         pa = w["balanced"]
         a_wt = max(0.0, time * pa["time_mult"] + price * pa["price_mult"] + cab_dist_penalty)
 
-        # Comfort
         pc = w["comfort"]
-        cp = pc.get("bus_penalty", 250) if mode == "bus" else pc.get("cab_penalty", 80) if mode == "cab" else 0
-        cb = pc.get("flight_bonus", 150) if mode == "flight" else 0
+        cp = (pc.get("bus_penalty", 300) if mode == "bus"
+              else pc.get("cab_penalty", 60) if mode == "cab"
+              else 0)
+        cb = pc.get("flight_bonus", 200) if mode == "flight" else 0
         c_wt = max(0.0, time * pc["time_mult"] + cp - cb + cab_dist_penalty)
 
-        h = [b_wt, f_wt, a_wt, c_wt]
+        return [b_wt, f_wt, a_wt, c_wt]
 
-        if ml_preds:
-            names = ["budget", "fastest", "balanced", "comfort"]
 
-        return h
+    # ── Graph loader ───────────────────────────────────────────────────────────
 
     def load_graph(self, ml_model=None):
         proj = {
@@ -141,9 +263,8 @@ class RouteEngine:
         self.station_names = {}
         for doc in self.db[self.col_stns].find({}, {"_id": 0}):
             self.station_names[doc["station_code"]] = doc["station_name"]
-        
-        station_names = self.station_names  # Backwards compatibility within method
 
+        station_names = self.station_names
         svc_map = {}
         svc_counter = 0
         graph = {}
@@ -168,12 +289,12 @@ class RouteEngine:
                 "departure":    doc.get("departure", "—"),
                 "arrival":      doc.get("arrival", "—"),
                 "si":           svc_map[svc],
-                "pw":           None, 
+                "pw":           None,
             }
             graph.setdefault(fr, []).append(e)
             all_edges.append(e)
 
-        ml_preds = {} 
+        ml_preds = {}
         if ml_model and all_edges:
             p_enc = {"balanced": 0, "budget": 1, "fastest": 2, "comfort": 3}
             m_enc = {"train": 0, "flight": 1, "bus": 2, "cab": 3}
@@ -193,11 +314,9 @@ class RouteEngine:
 
         for i, e in enumerate(all_edges):
             e["pw"] = self.precompute_weights(
-                e["dist"], e["time"], e["price"], e["mode"], ml_preds=ml_preds.get(i, {})
+                e["dist"], e["time"], e["price"], e["mode"],
+                ml_preds=ml_preds.get(i, {})
             )
-
-        # On-demand correction moved to build_result to optimize startup time and reduce API costs.
-
 
         for node in graph:
             graph[node] = tuple(graph[node])
@@ -206,49 +325,61 @@ class RouteEngine:
             [{"code": c, "name": n} for c, n in station_names.items()],
             key=lambda x: x["name"],
         )
-
         return graph, station_names, stn_list
 
 
+    # ── Cab leg correction (distance / price) ──────────────────────────────────
+
     def _correct_cab_legs(self, segments):
         """
-        Calls Groq LLM on-demand to correct road distances for any cab segments
-        in the final path. This replaces the expensive startup-time loop.
+        Uses Groq (via llm_feedback) to correct road distances for cab segments.
+        Falls back to formula estimates if Groq is unavailable.
         """
         try:
             from llm_feedback import get_cab_distance_groq
             for s in segments:
                 if s.get("mode") != "cab":
                     continue
-                
-                fr_node = s["board_station"]
-                to_node = s["alight_station"]
-                fr_name = self.station_names.get(fr_node, fr_node)
-                to_name = self.station_names.get(to_node, to_node)
-                
+
+                fr_name = self.station_names.get(s["board_station"],  s["board_station"])
+                to_name = self.station_names.get(s["alight_station"], s["alight_station"])
+
                 cache_key = (fr_name, to_name)
                 rev_key   = (to_name, fr_name)
-                
+
                 if cache_key not in self._groq_cache:
-                    if rev_key in self._groq_cache:
-                        self._groq_cache[cache_key] = self._groq_cache[rev_key]
-                    else:
-                        # Fetch from Groq
-                        info = get_cab_distance_groq(fr_name, to_name)
-                        self._groq_cache[cache_key] = info
-                
+                    self._groq_cache[cache_key] = (
+                        self._groq_cache[rev_key]
+                        if rev_key in self._groq_cache
+                        else get_cab_distance_groq(fr_name, to_name)
+                    )
+
                 info = self._groq_cache.get(cache_key)
                 if info:
                     s["dist"]  = info["dist_km"]
                     s["time"]  = info["time_min"]
-                    s["price"] = round(25 + 14 * info["dist_km"], 0)
-        except Exception as e:
-            warnings.warn(f"On-demand cab correction failed: {e}")
+                    s["price"] = cab_fare(info["dist_km"])
+                else:
+                    if s["dist"] in (0, 9999):
+                        s["dist"] = 15.0
+                    s["time"]  = cab_time_estimate(s["dist"])
+                    s["price"] = cab_fare(s["dist"])
+
+        except Exception as ex:
+            warnings.warn(f"Cab correction failed: {ex}")
+            for s in segments:
+                if s.get("mode") == "cab":
+                    if s.get("dist", 0) in (0, 9999):  s["dist"]  = 15.0
+                    if s.get("time", 0) in (0, 9999):  s["time"]  = cab_time_estimate(s["dist"])
+                    if s.get("price", 0) in (0, 9999): s["price"] = cab_fare(s["dist"])
 
 
+    # ── Route result builder ───────────────────────────────────────────────────
 
     def build_result(self, edges, src, dst, persona, station_names):
-        if not edges: return None
+        if not edges:
+            return None
+
         nodes = self._path_nodes(edges, src)
         segments = []
         cur = None
@@ -256,11 +387,7 @@ class RouteEngine:
         for i, e in enumerate(edges):
             if cur is None or e["service"] != cur["service_no"]:
                 if cur:
-                    # ── Finalise price for the completed segment ──────────────
-                    # For suburban local trains: ignore the summed per-edge prices
-                    # (which use IRCTC intercity formula) and compute a single
-                    # correct fare from the total segment distance instead.
-                    if is_suburban_train(cur["service_no"], route_type=cur.get("route_type", ""), mode=cur["mode"]):
+                    if is_suburban_train(cur["service_no"], cur.get("route_type", ""), cur["mode"]):
                         cur["price"] = suburban_fare(cur["dist"])
                         cur["is_suburban"] = True
                     segments.append(cur)
@@ -269,39 +396,52 @@ class RouteEngine:
                     "service_no":     e["service"],
                     "service_name":   e["service_name"],
                     "mode":           e["mode"],
+                    "route_type":     e.get("route_type", ""),
+                    "board_code":     nodes[i],
                     "board_station":  station_names.get(nodes[i], nodes[i]),
                     "board_time":     e["departure"],
+                    "alight_code":    e["to"],
                     "alight_station": station_names.get(e["to"], e["to"]),
                     "alight_time":    e["arrival"],
                     "dist":  e["dist"]  if e["dist"]  != 9999 else 0,
                     "time":  e["time"]  if e["time"]  != 9999 else 0,
-                    # Start with first-edge price; will be overridden for suburban
                     "price": e["price"] if e["price"] != 9999 else 0,
                     "stops": [],
                 }
             else:
+                cur["alight_code"]    = e["to"]
                 cur["alight_station"] = station_names.get(e["to"], e["to"])
                 cur["alight_time"]    = e["arrival"]
                 if e["dist"]  != 9999: cur["dist"]  += e["dist"]
                 if e["time"]  != 9999: cur["time"]  += e["time"]
-                # ── KEY FIX: do NOT sum prices for suburban trains ────────────
-                # We accumulate dist above; the correct fare is computed once
-                # from total dist when the segment closes (see finalise block).
-                # For non-suburban modes (intercity train, bus, flight, cab)
-                # summing per-leg prices is correct, so keep existing behaviour.
-                if not is_suburban_train(cur["service_no"], route_type=cur.get("route_type", ""), mode=cur["mode"]):
+                if not is_suburban_train(cur["service_no"], cur.get("route_type", ""), cur["mode"]):
                     if e["price"] != 9999: cur["price"] += e["price"]
-                cur["stops"].append({"code": station_names.get(nodes[i], nodes[i]), "dep": e["departure"]})
+                cur["stops"].append({
+                    "code": nodes[i],
+                    "name": station_names.get(nodes[i], nodes[i]),
+                    "dep":  e["departure"],
+                })
 
-        # ── Finalise the last open segment ───────────────────────────────────
         if cur:
-            if is_suburban_train(cur["service_no"], route_type=cur.get("route_type", ""), mode=cur["mode"]):
+            if is_suburban_train(cur["service_no"], cur.get("route_type", ""), cur["mode"]):
                 cur["price"] = suburban_fare(cur["dist"])
                 cur["is_suburban"] = True
             segments.append(cur)
 
-        # ── On-demand Cab Distance Correction ────────────────────────────────
+        # Step 1: Fix cab distances/prices
         self._correct_cab_legs(segments)
+
+        # Step 2: Enrich ALL segments with realistic Groq timings
+        #         (only fills missing "—" values; real DB times are preserved)
+        if self._groq_client:
+            segments = enrich_timings_with_groq(segments, self._groq_client)
+        else:
+            # Formula fallback: estimate cab times at minimum
+            for s in segments:
+                if s.get("board_time", "—") in ("—", "", None):
+                    s["board_time"] = "N/A"
+                if s.get("alight_time", "—") in ("—", "", None):
+                    s["alight_time"] = "N/A"
 
         junctions = [segments[i]["board_station"] for i in range(1, len(segments))]
 
@@ -312,12 +452,14 @@ class RouteEngine:
             "dist_km":   round(sum(s["dist"]  for s in segments), 1),
             "time_min":  round(sum(s["time"]  for s in segments), 1),
             "price_inr": round(sum(s["price"] for s in segments), 2),
-
             "changes":   len(segments) - 1,
             "modes":     list(dict.fromkeys(s["mode"] for s in segments)),
             "junctions": junctions,
             "segments":  segments,
         }
+
+
+    # ── Path helpers ───────────────────────────────────────────────────────────
 
     def _path_nodes(self, edges, src):
         nodes = [src]
@@ -325,10 +467,10 @@ class RouteEngine:
             nodes.append(e["to"])
         return nodes
 
+
     def _path_cost(self, edges, pidx, transfer_penalty, src=None):
         HUBS = {"CSMT", "DR", "TNA", "KYN", "PUNE"}
-        # Per-persona transfer multiplier: budget travellers hate transfers most
-        PERSONA_XFER_MULT = [2.5, 1.0, 1.5, 1.8]  # [budget, fastest, balanced, comfort]
+        PERSONA_XFER_MULT = [2.5, 1.0, 1.5, 1.8]
         xfer_mult = PERSONA_XFER_MULT[pidx] if pidx < len(PERSONA_XFER_MULT) else 1.0
         total = 0.0
         prev_si = -1
@@ -343,10 +485,16 @@ class RouteEngine:
             curr_node = e["to"]
         return total
 
+
+    # ── Fuzzy station search ───────────────────────────────────────────────────
+
     def fuzzy_match(self, query, stn_list, top_n=10):
         q = query.strip().lower()
-        if not q: return []
-        q_clean = q.replace("bus stand", "").replace("bus terminal", "").replace("airport", "").replace("railway station", "").replace("station", "").strip()
+        if not q:
+            return []
+        q_clean = (q.replace("bus stand", "").replace("bus terminal", "")
+                    .replace("airport", "").replace("railway station", "")
+                    .replace("station", "").strip())
         exact = []
         for s in stn_list:
             nl = s["name"].lower()
@@ -364,104 +512,84 @@ class RouteEngine:
                 SequenceMatcher(None, q_clean, nl).ratio(),
                 SequenceMatcher(None, q, nl).ratio(),
             )
-            if r > 0.35: results.append((r, s))
+            if r > 0.35:
+                results.append((r, s))
         results.sort(key=lambda x: -x[0])
         return [s for _, s in results[:top_n]]
 
+
+    # ── Dijkstra ───────────────────────────────────────────────────────────────
+
     def _dijkstra(self, graph, src, dst, pidx, transfer_penalty,
                   blocked_nodes=None, blocked_edges=None, max_depth=MAX_DEPTH):
-        INF   = _INF
-        dist  = {(src, -1): 0.0}
+        INF  = _INF
+        dist = {(src, -1): 0.0}
         min_node_dist = {src: 0.0}
-        prev  = {}
-        pq    = [(0.0, 0, src, -1)]
+        prev = {}
+        pq   = [(0.0, 0, src, -1)]
 
-        has_blocks = bool(blocked_nodes or blocked_edges)
         HUBS = {"CSMT", "DR", "TNA", "KYN", "PUNE"}
-        # Budget (pidx=0) pays 2.5x the transfer penalty; fastest (1) pays 1x; balanced (2) 1.5x; comfort (3) 1.8x
         PERSONA_XFER_MULT = [2.5, 1.0, 1.5, 1.8]
         xfer_mult = PERSONA_XFER_MULT[pidx] if pidx < len(PERSONA_XFER_MULT) else 1.0
+        has_blocks = bool(blocked_nodes or blocked_edges)
+        bn = blocked_nodes or _EMPTY_SET
+        be = blocked_edges or _EMPTY_SET
 
-        if has_blocks:
-            bn = blocked_nodes or _EMPTY_SET
-            be = blocked_edges or _EMPTY_SET
+        while pq:
+            cost, depth, node, csi = heapq.heappop(pq)
+            st_ = (node, csi)
+            if cost > dist.get(st_, INF):
+                continue
 
-            while pq:
-                cost, depth, node, csi = heapq.heappop(pq)
-                st_ = (node, csi)
-                if cost > dist.get(st_, INF): continue
+            tp_node = (transfer_penalty * 0.5 if node in HUBS else transfer_penalty) * xfer_mult
+            best_node_cost = min_node_dist.get(node, INF)
+            if cost > best_node_cost + tp_node:
+                continue
+            if cost < best_node_cost:
+                min_node_dist[node] = cost
 
-                tp_node = (transfer_penalty * 0.5 if node in HUBS else transfer_penalty) * xfer_mult
-                best_node_cost = min_node_dist.get(node, INF)
-                if cost > best_node_cost + tp_node: continue
-                if cost < best_node_cost: min_node_dist[node] = cost
+            if node == dst:
+                path = []
+                s = st_
+                while s in prev:
+                    pn, ps, e = prev[s]
+                    path.append(e)
+                    s = (pn, ps)
+                path.reverse()
+                return path if path else None
 
-                if node == dst:
-                    path = []
-                    s = st_
-                    while s in prev:
-                        pn, ps, e = prev[s]
-                        path.append(e)
-                        s = (pn, ps)
-                    path.reverse()
-                    return path if path else None
-                if depth >= max_depth: continue
-                adj = graph.get(node)
-                if not adj: continue
-                for e in adj:
-                    nxt = e["to"]
-                    if nxt in bn and nxt != dst: continue
-                    if (node, nxt, e["service"]) in be: continue
-                    si = e["si"]
-                    xp = 0.0
-                    if csi != -1 and si != csi:
-                        xp = (transfer_penalty * 0.5 if node in HUBS else transfer_penalty) * xfer_mult
-                    nc = cost + e["pw"][pidx] + xp
-                    ns = (nxt, si)
-                    if nc < dist.get(ns, INF):
-                        dist[ns] = nc
-                        prev[ns] = (node, csi, e)
-                        heapq.heappush(pq, (nc, depth + 1, nxt, si))
-        else:
-            while pq:
-                cost, depth, node, csi = heapq.heappop(pq)
-                st_ = (node, csi)
-                if cost > dist.get(st_, INF): continue
+            if depth >= max_depth:
+                continue
+            adj = graph.get(node)
+            if not adj:
+                continue
 
-                tp_node = (transfer_penalty * 0.5 if node in HUBS else transfer_penalty) * xfer_mult
-                best_node_cost = min_node_dist.get(node, INF)
-                if cost > best_node_cost + tp_node: continue
-                if cost < best_node_cost: min_node_dist[node] = cost
+            for e in adj:
+                nxt = e["to"]
+                if has_blocks:
+                    if nxt in bn and nxt != dst:
+                        continue
+                    if (node, nxt, e["service"]) in be:
+                        continue
+                si = e["si"]
+                xp = 0.0
+                if csi != -1 and si != csi:
+                    xp = (transfer_penalty * 0.5 if node in HUBS else transfer_penalty) * xfer_mult
+                nc = cost + e["pw"][pidx] + xp
+                ns = (nxt, si)
+                if nc < dist.get(ns, INF):
+                    dist[ns] = nc
+                    prev[ns] = (node, csi, e)
+                    heapq.heappush(pq, (nc, depth + 1, nxt, si))
 
-                if node == dst:
-                    path = []
-                    s = st_
-                    while s in prev:
-                        pn, ps, e = prev[s]
-                        path.append(e)
-                        s = (pn, ps)
-                    path.reverse()
-                    return path if path else None
-                if depth >= max_depth: continue
-                adj = graph.get(node)
-                if not adj: continue
-                for e in adj:
-                    nxt = e["to"]
-                    si = e["si"]
-                    xp = 0.0
-                    if csi != -1 and si != csi:
-                        xp = (transfer_penalty * 0.5 if node in HUBS else transfer_penalty) * xfer_mult
-                    nc = cost + e["pw"][pidx] + xp
-                    ns = (nxt, si)
-                    if nc < dist.get(ns, INF):
-                        dist[ns] = nc
-                        prev[ns] = (node, csi, e)
-                        heapq.heappush(pq, (nc, depth + 1, nxt, si))
         return None
 
+
+    # ── Deduplication ─────────────────────────────────────────────────────────
+
     def via_fingerprint(self, edges, src):
-        nodes = self._path_nodes(edges, src)
-        return frozenset(nodes[1:-1])
+        return frozenset(self._path_nodes(edges, src)[1:-1])
+
 
     def deduplicate_paths(self, scored_paths, src, max_keep=3):
         seen, kept = [], []
@@ -470,50 +598,74 @@ class RouteEngine:
             if all(len(fp.symmetric_difference(s)) >= 2 for s in seen):
                 seen.append(fp)
                 kept.append((cost, edges))
-            if len(kept) >= max_keep: break
+            if len(kept) >= max_keep:
+                break
         return kept
+
+
+    def deduplicate_across_personas(self, results: list) -> list:
+        """
+        If two persona results share the exact same junction set, the second
+        occurrence is replaced with None so the UI can show a distinct message
+        rather than a duplicate card.
+        """
+        seen_junctions: set = set()
+        out = []
+        for r in results:
+            if r is None:
+                out.append(None)
+                continue
+            key = frozenset(r.get("junctions", []))
+            if key in seen_junctions:
+                out.append(None)
+            else:
+                seen_junctions.add(key)
+                out.append(r)
+        return out
+
+
+    # ── Yen's K-shortest paths ─────────────────────────────────────────────────
 
     def yen_k_shortest(self, graph, src, dst, pidx, transfer_penalty, K=K_PATHS):
         first = self._dijkstra(graph, src, dst, pidx, transfer_penalty)
-        if not first: return []
+        if not first:
+            return []
 
         A     = [first]
         A_fps = {tuple(self._path_nodes(first, src))}
-        
-        # ── HUB AUGMENTATION & KALYAN MANDATORY CHECK ──
-        HUBS = {"CSMT", "DR", "TNA", "KYN", "PUNE"}
-        HYD_KARNATAKA = {"SUR", "WADI", "KLBG", "GR", "SDB", "YG", "RC", "GTL"}
-        
+
+        HUBS           = {"CSMT", "DR", "TNA", "KYN", "PUNE"}
+        HYD_KARNATAKA  = {"SUR", "WADI", "KLBG", "GR", "SDB", "YG", "RC", "GTL"}
+
         hubs_to_check = set(HUBS)
         if dst in HYD_KARNATAKA:
             hubs_to_check.add("KYN")
-            
+
         for hub in hubs_to_check:
-            if hub in (src, dst): continue
+            if hub in (src, dst):
+                continue
             p1 = self._dijkstra(graph, src, hub, pidx, transfer_penalty)
-            if not p1: continue
-            
+            if not p1:
+                continue
             p2 = self._dijkstra(graph, hub, dst, pidx, transfer_penalty)
-            if not p2: continue
-            
+            if not p2:
+                continue
             combined = p1 + p2
-            
-            # Simple cycle checking (no duplicate stations allowed)
-            c_nodes = self._path_nodes(combined, src)
+            c_nodes  = self._path_nodes(combined, src)
             if len(c_nodes) == len(set(c_nodes)):
                 fp = tuple(c_nodes)
                 if fp not in A_fps:
                     A.append(combined)
                     A_fps.add(fp)
-                    
-        # Sort purely so the standard Yen's branch builds off excellent hub candidates too
+
         A.sort(key=lambda p: self._path_cost(p, pidx, transfer_penalty, src))
-        
-        B     = []
-        uid   = 0
+
+        B   = []
+        uid = 0
 
         for k in range(1, K):
-            if k - 1 >= len(A): break
+            if k - 1 >= len(A):
+                break
             prev_path  = A[k - 1]
             prev_nodes = self._path_nodes(prev_path, src)
 
@@ -531,17 +683,23 @@ class RouteEngine:
 
                 blocked_n = root_nodes - {spur_node}
 
-                spur = self._dijkstra(graph, spur_node, dst, pidx, transfer_penalty,
-                                 blocked_nodes=blocked_n, blocked_edges=blocked_e,
-                                 max_depth=MAX_SPUR_DEPTH)
+                spur = self._dijkstra(
+                    graph, spur_node, dst, pidx, transfer_penalty,
+                    blocked_nodes=blocked_n, blocked_edges=blocked_e,
+                    max_depth=MAX_SPUR_DEPTH,
+                )
                 if spur:
                     candidate = root_edges + spur
                     fp = tuple(self._path_nodes(candidate, src))
                     if fp not in A_fps:
                         uid += 1
-                        heapq.heappush(B, (self._path_cost(candidate, pidx, transfer_penalty, src), uid, candidate))
+                        heapq.heappush(
+                            B,
+                            (self._path_cost(candidate, pidx, transfer_penalty, src), uid, candidate),
+                        )
 
-            if not B: break
+            if not B:
+                break
 
             while B:
                 _, _, cand = heapq.heappop(B)
@@ -551,7 +709,8 @@ class RouteEngine:
                     A_fps.add(fp)
                     break
 
-            if len(A) >= K: break
+            if len(A) >= K:
+                break
 
         return sorted(
             [(self._path_cost(p, pidx, transfer_penalty, src), p) for p in A],

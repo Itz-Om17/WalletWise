@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Search, Map, Zap, Plane, Train, Bus, Settings, LogOut, User, ArrowLeft, Layers, Eye } from 'lucide-react';
+import { Search, Map, Zap, Plane, Train, Bus, Settings, LogOut, User, ArrowLeft, Layers, Eye, Sparkles, ChevronDown } from 'lucide-react';
 import Autocomplete from '../components/Autocomplete';
 import RouteCard from '../components/RouteCard';
 import RouteMap from '../components/RouteMap';
@@ -39,6 +39,7 @@ export default function Planner() {
   const [profileOpen, setProfileOpen] = useState(false);
   const userEmail = localStorage.getItem('walletwise_email') || 'User';
   const [recommendation, setRecommendation] = useState(null);
+  const [insightExpanded, setInsightExpanded] = useState(false);
 
   // Map view state
   const [mapOpen, setMapOpen] = useState(false);
@@ -328,19 +329,9 @@ export default function Planner() {
               {results && (
                 <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="flex flex-col gap-4">
                   
-                  {/* Time badge & Recommendation */}
+                  {/* Time badge */}
                   <div className="flex flex-wrap items-center gap-2 mb-2">
                     <span className="bg-emerald-50 border border-emerald-200 text-emerald-700 px-3 py-1 rounded-lg text-xs font-bold flex items-center gap-1.5"><Zap size={14}/> Found in {timeTaken.toFixed(2)}s</span>
-                    
-                    {recommendation && (
-                      <motion.div 
-                        initial={{ opacity: 0, scale: 0.9 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        className="bg-indigo-600 text-white px-3 py-1 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-md shadow-indigo-200"
-                      >
-                        <Map size={14}/> {recommendation.recommended_persona.toUpperCase()} RECOMMENDED: {recommendation.reason}
-                      </motion.div>
-                    )}
                   </div>
 
                   {/* ── MAP SECTION (slides in from top) ── */}
@@ -465,25 +456,52 @@ export default function Planner() {
                       const pc = PERSONA_COLORS[persona];
                       const isSelected = mapOpen && selectedPersona === persona;
                       
+                      const isRecommended = recommendation && recommendation.recommended_persona && persona === recommendation.recommended_persona.toLowerCase();
+
                       return (
-                        <motion.div
-                          key={i}
-                          layout
-                          style={{
-                            borderColor: isSelected ? pc?.primary : undefined,
-                            boxShadow: isSelected ? `0 0 0 2px ${pc?.primary}40, 0 4px 20px ${pc?.primary}20` : undefined,
-                          }}
-                          className={`rounded-2xl transition-all duration-300 ${isSelected ? 'ring-2 ring-opacity-40' : ''}`}
-                        >
-                          <RouteCard 
-                            route={r} 
-                            label={badge.label}
-                            badgeClass={badge.class}
-                            badgeIcon={badge.icon}
-                            isBest={i === 0}
-                            onSelectRoute={() => handleViewOnMap(r, i)}
-                          />
-                        </motion.div>
+                        <div key={i} className="flex flex-col gap-3">
+                          {isRecommended && (
+                            <div 
+                              onClick={() => setInsightExpanded(!insightExpanded)}
+                              className="flex flex-col cursor-pointer bg-gradient-to-r from-indigo-50 to-purple-50 border border-indigo-200 rounded-xl p-3 shadow-sm hover:shadow-md transition-all"
+                            >
+                              <div className="flex items-center gap-2 text-indigo-700 font-bold text-sm">
+                                <Sparkles size={16} className="text-amber-500" />
+                                WalletWise Recommended
+                                <ChevronDown size={16} className={`ml-auto transition-transform ${insightExpanded ? 'rotate-180' : ''}`} />
+                              </div>
+                              <AnimatePresence>
+                                {insightExpanded && (
+                                  <motion.div
+                                    initial={{ height: 0, opacity: 0, marginTop: 0 }}
+                                    animate={{ height: 'auto', opacity: 1, marginTop: 8 }}
+                                    exit={{ height: 0, opacity: 0, marginTop: 0 }}
+                                    className="overflow-hidden text-xs text-indigo-900 font-medium leading-relaxed border-t border-indigo-200/50 pt-2"
+                                  >
+                                    {recommendation.reason}
+                                  </motion.div>
+                                )}
+                              </AnimatePresence>
+                            </div>
+                          )}
+                          <motion.div
+                            layout
+                            style={{
+                              borderColor: isSelected ? pc?.primary : undefined,
+                              boxShadow: isSelected ? `0 0 0 2px ${pc?.primary}40, 0 4px 20px ${pc?.primary}20` : undefined,
+                            }}
+                            className={`rounded-2xl transition-all duration-300 h-full ${isSelected ? 'ring-2 ring-opacity-40' : ''} ${isRecommended && !isSelected ? 'ring-2 ring-indigo-300 shadow-lg shadow-indigo-100' : ''}`}
+                          >
+                            <RouteCard 
+                              route={r} 
+                              label={badge.label}
+                              badgeClass={badge.class}
+                              badgeIcon={badge.icon}
+                              isBest={i === 0}
+                              onSelectRoute={() => handleViewOnMap(r, i)}
+                            />
+                          </motion.div>
+                        </div>
                       );
                     })}
                   </motion.div>

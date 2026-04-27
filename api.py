@@ -1,3 +1,7 @@
+import os
+from dotenv import load_dotenv
+load_dotenv()
+
 from fastapi import FastAPI, HTTPException, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -7,9 +11,11 @@ from typing import List, Dict, Any, Optional
 import bcrypt
 import jwt
 from datetime import datetime, timedelta
+import joblib
+import pandas as pd
 
 from route_engine import RouteEngine
-from llm_feedback import generate_route_explanation, apply_feedback_to_db
+from llm_feedback import generate_route_explanation, apply_feedback_to_db, generate_recommendation_insight
 
 # Constants
 MONGO_URI        = "mongodb://localhost:27017/"
@@ -263,6 +269,14 @@ def explain_route(req: ExplainRequest, current_user: str = Depends(get_current_u
 
 # ── USER HISTORY & RECOMMENDATIONS ──────────────────────────────────────────
 
+# Load the ML model safely (triggered reload)
+ML_MODEL_PATH = os.path.join(os.path.dirname(__file__), "recommender.pkl")
+recommender_model = None
+try:
+    recommender_model = joblib.load(ML_MODEL_PATH)
+except Exception as e:
+    print(f"Warning: Could not load recommender model. {e}")
+
 class SaveHistoryRequest(BaseModel):
     persona: str
     route: Dict[str, Any]
@@ -301,22 +315,83 @@ def get_user_recommendation(current_user: str = Depends(get_current_user)):
     if not history:
         return {"recommended_persona": "balanced", "reason": "No history yet. Defaulting to balanced."}
     
-    # Statistical Persona Affinity
-    counts = {}
+    if recommender_model is None:
+        # Fallback to statistical if model isn't loaded
+        counts = {}
+        for h in history:
+            p = h.get("persona", "balanced")
+            counts[p] = counts.get(p, 0) + 1
+        top_persona = max(counts, key=counts.get)
+        return {
+            "recommended_persona": top_persona,
+            "reason": "Based on a basic count of your previous choices (ML model unavailable)."
+        }
+
+    # Extract features from history to feed into ML model
+    total_dist = 0.0
+    total_price = 0.0
+    total_changes = 0
+    total_hour = 0
+    valid_records = 0
+    
+    persona_counts = {"budget": 0, "fastest": 0, "balanced": 0}
+
     for h in history:
         p = h.get("persona", "balanced")
-        counts[p] = counts.get(p, 0) + 1
+        persona_counts[p] = persona_counts.get(p, 0) + 1
+        summary = h.get("route_summary", {})
+        if "dist" in summary and "price" in summary:
+            total_dist += float(summary.get("dist", 0))
+            total_price += float(summary.get("price", 0))
+            total_changes += int(summary.get("changes", 0))
+            # Get the hour of the search/travel
+            dt = h.get("timestamp", datetime.utcnow())
+            total_hour += dt.hour
+            valid_records += 1
+
+    if valid_records == 0:
+        return {"recommended_persona": "balanced", "reason": "Not enough feature data. Defaulting to balanced."}
+
+    avg_dist = total_dist / valid_records
+    avg_price = total_price / valid_records
+    avg_changes = int(total_changes / valid_records)
+    avg_hour = int(total_hour / valid_records)
     
-    # Get top persona
-    top_persona = max(counts, key=counts.get)
+    total_history = len(history)
+    budget_pct = persona_counts.get("budget", 0) / total_history
+    fastest_pct = persona_counts.get("fastest", 0) / total_history
+    balanced_pct = persona_counts.get("balanced", 0) / total_history
+
+    # Prepare for prediction (must match the trained dataframe columns exactly)
+    X = pd.DataFrame([{
+        "avg_dist_km": avg_dist,
+        "avg_price_inr": avg_price,
+        "hr_of_day": avg_hour,
+        "changes": avg_changes,
+        "budget_pct": budget_pct,
+        "fastest_pct": fastest_pct,
+        "balanced_pct": balanced_pct
+    }])
     
-    reasons = {
-        "budget": "You consistently choose cost-effective routes.",
-        "fastest": "You prioritize arrival speed in your travel history.",
-        "balanced": "You tend to pick the most efficient overall routes."
-    }
+    prediction = recommender_model.predict(X)
+    top_persona = prediction[0]
+    
+    # Ask the LLM for a highly personalized insight based on actual history
+    llm_reason = None
+    try:
+        llm_reason = generate_recommendation_insight(history, top_persona)
+    except Exception as e:
+        print(f"Groq recommendation insight failed: {e}")
+
+    if not llm_reason:
+        reasons = {
+            "budget": f"Based on your habits ({int(budget_pct*100)}% budget preference) and ~{int(avg_dist)}km trips, AI recommends budget.",
+            "fastest": f"Recognizing your strong preference ({int(fastest_pct*100)}%) for speed, AI recommends the fastest route.",
+            "balanced": f"Balancing your habits, AI suggests a balanced route considering average price (₹{int(avg_price)}) and distance."
+        }
+        llm_reason = reasons.get(top_persona, "Recommended by AI based on your travel habits.")
     
     return {
         "recommended_persona": top_persona,
-        "reason": reasons.get(top_persona, "Based on your previous choices.")
+        "reason": llm_reason
     }
